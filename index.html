@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Arcade Runner</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#0b0f14; color:#e6edf3; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; }
+  .wrap { min-height: 100svh; display:grid; place-items:center; padding:16px; }
+  .card { width:min(1024px, 100%); background:#0f1520; border:1px solid #1f2937; border-radius:16px; padding:12px; box-shadow:0 6px 30px rgba(0,0,0,.35); }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:4px 0 8px; font-size:14px; opacity:.9 }
+  canvas { width:100%; aspect-ratio: 960 / 540; display:block; touch-action: none; }
+  .hint { text-align:center; font-size:12px; opacity:.7; margin-top:6px }
+  button { background:#1f2a37; color:#e6edf3; border:1px solid #334155; border-radius:8px; padding:6px 10px; cursor:pointer }
+</style>
+<div class="wrap">
+  <div class="card">
+    <div class="row">
+      <div id="status">Status: Running</div>
+      <div class="btns">
+        <button id="btnReset">Reset</button>
+        <button id="btnPause">Pause/Resume</button>
+      </div>
+    </div>
+    <canvas id="game" width="960" height="540"></canvas>
+    <div class="hint">Space/Tap: Jump • Shift/Double-tap: Dash • ArrowDown/Swipe-down: Slide • P: Pause • R: Retry</div>
+  </div>
+</div>
+<script>
+(function(){
+  const W=960, H=540, GROUND_Y=H-96;
+  const GRAVITY=2400, JUMP_V=-900, DASH_VX=900, DASH_TIME=0.12, SLIDE_TIME=0.35, WORLD_BASE_SPEED=300;
+  const canvas = document.getElementById('game');
+  const statusEl = document.getElementById('status');
+  const btnReset = document.getElementById('btnReset');
+  const btnPause = document.getElementById('btnPause');
+  const ctx = canvas.getContext('2d');
+
+  // DPR setup
+  function setupCanvas(){
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    canvas.style.width = '100%';
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+  }
+  setupCanvas();
+  window.addEventListener('resize', setupCanvas);
+  window.addEventListener('orientationchange', setupCanvas);
+
+  const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
+  const aabb=(a,b)=> a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+  let player, hazards, pickups, particles;
+  let time, last, worldSpeed, speedTier, spawnT, pickupSpawnT, score, coinStreak, multiplier, dead, dashing, slowedT;
+  const keys = {}; const pointer = { down:false, x:0, y:0, lastTap:0, swipeY:0 };
+  let running = true, paused = false; let rafId = 0;
+
+  function reset(){
+    hazards=[]; pickups=[]; particles=[]; time=0; last=performance.now(); worldSpeed=WORLD_BASE_SPEED; speedTier=0; spawnT=0; pickupSpawnT=0; score=0; coinStreak=0; multiplier=1; dead=false; dashing=0; slowedT=0;
+    player={ x:120, y:GROUND_Y-64, w:56, h:64, vy:0, onGround:true, dashCD:0, slideTime:0, hasShield:false, magnetT:0, iFrames:0 };
+  }
+  function init(){ hazards=[]; pickups=[]; particles=[]; reset(); }
+  init();
+
+  function spawnHazard(){
+    const r=Math.random(); let type='spike';
+    if (speedTier<1) type = r<0.6?'spike':(r<0.85?'roller':'flyer');
+    else if (speedTier<3) type = r<0.4?'spike':(r<0.7?'roller':(r<0.9?'flyer':'gate'));
+    else type = r<0.3?'spike':(r<0.55?'roller':(r<0.8?'flyer':(r<0.93?'gate':'saw')));
+    const baseX=W+40;
+    if (type==='spike') hazards.push({ type, x:baseX, y:GROUND_Y-48, w:48, h:48, vx:-worldSpeed });
+    else if (type==='roller') hazards.push({ type, x:baseX, y:GROUND_Y-40, w:40, h:40, vx:-worldSpeed*1.1 });
+    else if (type==='flyer'){ const alt=[GROUND_Y-160,GROUND_Y-240,GROUND_Y-320][Math.floor(Math.random()*3)]; hazards.push({ type, x:baseX, y:alt, w:48, h:36, vx:-worldSpeed*0.9, vy:(Math.random()<0.5?80:-80), phase: Math.random()*Math.PI }); }
+    else if (type==='gate'){ const gapH=140; const gapY=clamp(GROUND_Y-80 - Math.random()*220, 120, GROUND_Y-140); hazards.push({ type, x:baseX, y:0, w:36, h:gapY-gapH/2, vx:-worldSpeed }); hazards.push({ type, x:baseX, y:gapY+gapH/2, w:36, h:H-(gapY+gapH/2), vx:-worldSpeed }); }
+    else if (type==='saw') hazards.push({ type, x:baseX, y:GROUND_Y-100, w:40, h:40, vx:-worldSpeed*1.2, vy:220, phase:0 });
+  }
+  function spawnPickup(){
+    const r=Math.random(); const type = r<0.7?'coin':(r<0.85?'shield':(r<0.95?'magnet':'slow'));
+    const baseX=W+40; const yBand=[GROUND_Y-80,GROUND_Y-180,GROUND_Y-280][Math.floor(Math.random()*3)];
+    pickups.push({ type, x:baseX, y:yBand, w:28, h:28, vx:-worldSpeed*0.95 });
+  }
+  function emit(x,y,color){ for(let i=0;i<8;i++){ particles.push({ x,y, vx:(Math.random()-0.5)*220, vy:-60 - Math.random()*120, life:0.5+Math.random()*0.4, color }); }}
+
+  function handleInput(){
+    const wantJump = keys[' '] || keys['Space'] || keys['ArrowUp'];
+    const wantSlide = keys['ArrowDown'];
+    const wantDash = keys['Shift'] || keys['ShiftLeft'] || keys['ShiftRight'];
+    if (pointer.down){ if (pointer.swipeY>24){ keys['ArrowDown']=true; } } else { keys['ArrowDown']=false; }
+    if (wantJump && player.onGround){ player.vy = JUMP_V; player.onGround = false; }
+    if (wantDash && dashing<=0 && player.dashCD<=0){ dashing = DASH_TIME; player.dashCD = 1.8; emit(player.x+player.w, player.y+player.h/2, 'rgba(135,206,250,0.9)'); }
+    if (wantSlide && player.onGround && player.slideTime<=0){ player.slideTime = SLIDE_TIME; }
+  }
+
+  function drawBG(t){
+    ctx.fillStyle='#0b0f14'; ctx.fillRect(0,0,W,H);
+    const lanes=[{speed:.2,color:'#0f1720',height:140},{speed:.5,color:'#0e1a26',height:110},{speed:1.0,color:'#0d2130',height:80}];
+    lanes.forEach((l,i)=>{ const off=(t*worldSpeed*l.speed)%W; ctx.fillStyle=l.color; for(let x=-W;x<W*2;x+=260){ ctx.fillRect(x-off+i*40, GROUND_Y+8+i*10, 200, l.height); }});
+    ctx.strokeStyle='#233447'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(0,GROUND_Y+.5); ctx.lineTo(W,GROUND_Y+.5); ctx.stroke();
+  }
+  function drawPlayer(){
+    ctx.save(); if (player.iFrames>0 && Math.floor(time*20)%2===0) ctx.globalAlpha=.5;
+    const isSliding = player.slideTime>0; const ph = isSliding? player.h*.6 : player.h; const py = isSliding? player.y + player.h - ph : player.y;
+    ctx.fillStyle='#84ccff'; ctx.fillRect(player.x, py, player.w, ph);
+    ctx.fillStyle='#b9e6ff'; ctx.fillRect(player.x + player.w*.2, py - 18, player.w*.6, 18);
+    ctx.strokeStyle='#57a7f2'; ctx.lineWidth=3; ctx.beginPath(); ctx.moveTo(player.x + player.w*.8, py + ph*.3); ctx.lineTo(player.x + player.w*.8 + 28, py + ph*.3 - 10*Math.sin(time*20)); ctx.stroke();
+    if (player.hasShield){ ctx.strokeStyle='rgba(130,255,214,0.8)'; ctx.lineWidth=3; ctx.strokeRect(player.x-6, py-24, player.w+12, ph+36); }
+    ctx.restore();
+  }
+  function drawHazard(h){
+    ctx.save();
+    if (h.type==='spike'){ ctx.fillStyle='#ff6b6b'; ctx.beginPath(); ctx.moveTo(h.x, h.y+h.h); ctx.lineTo(h.x+h.w/2, h.y); ctx.lineTo(h.x+h.w, h.y+h.h); ctx.closePath(); ctx.fill(); ctx.fillStyle='#824141'; ctx.fillRect(h.x, h.y+h.h-8, h.w, 8); }
+    else if (h.type==='roller'){ ctx.fillStyle='#f7b267'; const r=h.w/2,cx=h.x+r,cy=h.y+r; ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#84552d'; ctx.lineWidth=4; ctx.beginPath(); ctx.arc(cx,cy,r*.7,0,Math.PI*2); ctx.stroke(); ctx.strokeStyle='rgba(255,255,255,0.2)'; ctx.beginPath(); ctx.moveTo(h.x-16, cy); ctx.lineTo(h.x-2, cy); ctx.stroke(); }
+    else if (h.type==='flyer'){ ctx.fillStyle='#ffd166'; ctx.fillRect(h.x,h.y,h.w,h.h); ctx.fillStyle='#333'; ctx.fillRect(h.x + h.w*.6, h.y+4, 6, h.h-8); const blink = Math.sin((time + (h.phase||0))*8) > .6; ctx.fillStyle = blink? '#ff5' : '#aa3'; ctx.fillRect(h.x + 6, h.y + h.h/2 - 3, 6, 6); }
+    else if (h.type==='gate'){ ctx.fillStyle='#6aa0ff'; ctx.fillRect(h.x, h.y, h.w, h.h); ctx.fillStyle='#2a3b5e'; for (let y=h.y; y<h.y+h.h; y+=18){ ctx.fillRect(h.x+2, y+2, h.w-4, 6); } }
+    else if (h.type==='saw'){ ctx.fillStyle='#cbd5e1'; const r=h.w/2,cx=h.x+r,cy=h.y+r; ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.fill(); ctx.strokeStyle='#94a3b8'; ctx.lineWidth=2; for(let a=0;a<Math.PI*2;a+=Math.PI/6){ ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(cx+Math.cos(a)*r, cy+Math.sin(a)*r); ctx.stroke(); } }
+    ctx.restore();
+  }
+  function drawPickup(p){ ctx.save(); if (p.type==='coin'){ ctx.fillStyle='#ffd54a'; ctx.beginPath(); ctx.arc(p.x+p.w/2, p.y+p.h/2, p.w/2, 0, Math.PI*2); ctx.fill(); ctx.fillStyle='#b8860b'; ctx.fillRect(p.x + p.w/2 - 2, p.y+6, 4, p.h-12); }
+    else if (p.type==='shield'){ ctx.strokeStyle='#82ffd6'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(p.x+p.w/2, p.y+p.h/2, p.w/2, 0, Math.PI*2); ctx.stroke(); }
+    else if (p.type==='magnet'){ ctx.fillStyle='#ff7aa2'; ctx.fillRect(p.x,p.y,p.w,p.h); ctx.fillStyle='#fff'; ctx.fillRect(p.x+8,p.y+4,4,p.h-8); }
+    else if (p.type==='slow'){ ctx.fillStyle='#9aa6ff'; ctx.fillRect(p.x,p.y,p.w,p.h); ctx.fillStyle='#fff'; ctx.fillRect(p.x+6,p.y+6,p.w-12,p.h-12); }
+    ctx.restore(); }
+
+  function logic(dt){ if (!running || paused || dead) return; time += dt; if (Math.floor(time/15) > speedTier){ speedTier = Math.floor(time/15); worldSpeed *= 1.08; }
+    const slowFactor = slowedT>0 ? 0.6 : 1; if (slowedT>0) slowedT -= dt;
+    spawnT -= dt; if (spawnT<=0){ spawnHazard(); spawnT = Math.max(0.55, 1.25 - speedTier*0.08); }
+    pickupSpawnT -= dt; if (pickupSpawnT<=0){ spawnPickup(); pickupSpawnT = 2.5 + Math.random()*1.2; }
+    handleInput();
+    if (dashing>0){ player.x += DASH_VX*dt; dashing -= dt; }
+    if (player.slideTime>0) player.slideTime -= dt;
+    player.vy += GRAVITY*dt; player.y += player.vy*dt; if (player.y + player.h >= GROUND_Y){ player.y = GROUND_Y - player.h; player.vy = 0; player.onGround = true; } else player.onGround=false;
+    if (player.dashCD>0) player.dashCD -= dt; if (player.iFrames>0) player.iFrames -= dt; if (player.magnetT>0) player.magnetT -= dt;
+    hazards.forEach(h=>{ h.x += h.vx * slowFactor * dt; if (h.type==='flyer'){ h.phase=(h.phase||0)+dt; h.y += (h.vy||0) * Math.sin(h.phase*2) * dt; } else if (h.type==='saw'){ h.phase=(h.phase||0)+dt; h.y += (h.vy||0) * Math.sin(h.phase*1.5) * dt; }});
+    hazards = hazards.filter(h=> h.x + h.w > -40);
+    pickups.forEach(p=>{ p.x += p.vx * slowFactor * dt; if (player.magnetT>0 && p.type==='coin'){ const px=p.x+p.w/2, py=p.y+p.h/2, cx=player.x+player.w/2, cy=player.y+player.h/2; const dx=cx-px, dy=cy-py; const d=Math.hypot(dx,dy); const pull = d<180 ? (180-d) * 1.2 * dt : 0; if (pull>0){ p.x += (dx/(d||1)) * pull; p.y += (dy/(d||1)) * pull; } }});
+    pickups = pickups.filter(p=> p.x + p.w > -40);
+    const playerRect = player.slideTime>0 ? { x:player.x, y:player.y + player.h - player.h*0.6, w:player.w, h:player.h*0.6 } : { x:player.x, y:player.y, w:player.w, h:player.h };
+    for (let i=0;i<hazards.length;i++){ const h=hazards[i]; if (aabb(playerRect,h)){ if (player.iFrames>0) continue; if (player.hasShield){ player.hasShield=false; player.iFrames=0.6; emit(player.x+player.w/2, player.y+player.h/2, 'rgba(130,255,214,0.8)'); hazards.splice(i,1); i--; continue; } else { dead=true; break; } } }
+    for (let i=0;i<pickups.length;i++){ const p=pickups[i]; if (aabb(playerRect,p)){ if (p.type==='coin'){ score += 1 * multiplier; coinStreak += 1; if (coinStreak % 10 === 0) multiplier += 1; emit(p.x+p.w/2, p.y+p.h/2, 'rgba(255,213,74,0.9)'); }
+      else if (p.type==='shield'){ player.hasShield=true; emit(player.x, player.y, 'rgba(130,255,214,0.8)'); }
+      else if (p.type==='magnet'){ player.magnetT=8; emit(player.x, player.y, 'rgba(255,122,162,0.8)'); }
+      else if (p.type==='slow'){ slowedT=2; emit(player.x, player.y, 'rgba(154,166,255,0.8)'); }
+      pickups.splice(i,1); i--; } }
+    score += (worldSpeed/100) * dt; }
+
+  function render(){
+    drawBG(time);
+    particles.forEach(pr=>{ pr.x += pr.vx * 0.016; pr.y += pr.vy * 0.016; pr.vy += 800*0.016; pr.life -= 0.016; ctx.fillStyle=pr.color; ctx.globalAlpha=Math.max(0,pr.life); ctx.fillRect(pr.x,pr.y,3,3); ctx.globalAlpha=1; });
+    particles = particles.filter(p=>p.life>0);
+    hazards.forEach(drawHazard); pickups.forEach(drawPickup); drawPlayer();
+    ctx.fillStyle = '#e6edf3'; ctx.font = '16px ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto'; ctx.fillText('Score: '+Math.floor(score).toLocaleString(), 16, 28); ctx.fillText('Best: '+(Number(localStorage.getItem('runner_best_preview')||'0')), W-140, 28); ctx.fillText('x'+multiplier, 16, 50);
+    if (paused){ ctx.fillStyle='rgba(0,0,0,0.5)'; ctx.fillRect(0,0,W,H); ctx.fillStyle='#e6edf3'; ctx.font='bold 28px ui-sans-serif, system-ui'; ctx.fillText('Paused', W/2 - 56, H/2 - 10); }
+    if (!running){ ctx.fillStyle='rgba(0,0,0,0.45)'; ctx.fillRect(0,0,W,H); ctx.fillStyle='#e6edf3'; ctx.font='bold 28px ui-sans-serif, system-ui'; ctx.fillText('Auto-Started', W/2 - 90, H/2 - 10); }
+    if (dead){ ctx.fillStyle='rgba(0,0,0,0.55)'; ctx.fillRect(0,0,W,H); ctx.fillStyle='#e6edf3'; ctx.font='bold 28px ui-sans-serif, system-ui'; ctx.fillText('Game Over', W/2 - 90, H/2 - 20); ctx.font='16px ui-sans-serif, system-ui'; ctx.fillText('Press R to Retry', W/2 - 70, H/2 + 8); ctx.fillText('Score: '+Math.floor(score), W/2 - 60, H/2 + 28); }
+  }
+
+  function frame(now){ const dt = Math.min(0.033, (now - last)/1000); last = now; if (running && !paused) logic(dt); render(); rafId = requestAnimationFrame(frame); }
+  rafId = requestAnimationFrame(frame);
+
+  // Controls & UI
+  function retry(){ if (dead){ const s=Math.floor(score); const best = Number(localStorage.getItem('runner_best_preview')||'0'); if (s>best) localStorage.setItem('runner_best_preview', String(s)); reset(); dead=false; running=true; statusEl.textContent = 'Status: Running'; } }
+  function togglePause(){ paused=!paused; statusEl.textContent = 'Status: ' + (paused?'Paused':'Running'); }
+  function doReset(){ const best = Number(localStorage.getItem('runner_best_preview')||'0'); reset(); dead=false; running=false; statusEl.textContent = 'Status: Idle'; }
+  btnReset.addEventListener('click', doReset);
+  btnPause.addEventListener('click', togglePause);
+
+  function onKey(e, down){ keys[e.key]=down; if (down && e.key.toLowerCase()==='p') togglePause(); if (down && e.key.toLowerCase()==='r') retry(); if (down && (e.key===' '||e.key==='Space')) running=true; }
+  function onPointerDown(e){ e.preventDefault(); pointer.down=true; pointer.x=e.clientX; pointer.y=e.clientY; const now=performance.now(); if (now - pointer.lastTap < 250){ keys['Shift']=true; setTimeout(()=>{ keys['Shift']=false; }, 80); } pointer.lastTap=now; running=true; }
+  function onPointerMove(e){ if (!pointer.down) return; pointer.swipeY = (e.clientY - pointer.y); }
+  function onPointerUp(){ pointer.down=false; pointer.swipeY=0; }
+
+  const onKeyDown=(e)=>onKey(e,true), onKeyUp=(e)=>onKey(e,false);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('pointerdown', onPointerDown, { passive:false });
+  window.addEventListener('pointermove', onPointerMove, { passive:false });
+  window.addEventListener('pointerup', onPointerUp, { passive:false });
+  window.addEventListener('pointercancel', onPointerUp, { passive:false });
+  window.addEventListener('blur', ()=>{ paused=true; statusEl.textContent='Status: Paused'; });
+
+})();
+</script>
+</html>
